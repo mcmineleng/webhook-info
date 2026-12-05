@@ -192,6 +192,8 @@ public class WebhookService extends Service {
         try (Socket sock = c;
              InputStream is = sock.getInputStream();
              OutputStream os = sock.getOutputStream()) {
+            // 任何异常/半截请求最多卡 15s 就断，绝不无限阻塞、不泄漏线程
+            try { sock.setSoTimeout(15000); } catch (Exception ignored) {}
             // 逐字节读请求行，避免 BufferedReader 预读把 body 字节吞进缓冲区
             String line = readLine(is);
             if (line == null || line.isEmpty()) return;
@@ -202,6 +204,8 @@ public class WebhookService extends Service {
             String query = target.contains("?") ? target.substring(target.indexOf('?') + 1) : "";
 
             int contentLength = 0;
+            boolean expectContinue = false;
+            boolean chunked = false;
             String gotToken = null;
             String header;
             while ((header = readLine(is)) != null && !header.isEmpty()) {
@@ -211,23 +215,38 @@ public class WebhookService extends Service {
                 String v = header.substring(colon + 1).trim();
                 if (k.equals("content-length")) {
                     try { contentLength = Integer.parseInt(v); } catch (Exception ignored) {}
+                } else if (k.equals("expect")) {
+                    expectContinue = v.contains("100-continue");
+                } else if (k.equals("transfer-encoding")) {
+                    chunked = v.toLowerCase().contains("chunked");
                 } else if (k.equals("x-webhook-token")) {
                     gotToken = v;
                 }
             }
 
-            // body 严格按 Content-Length 读「原始字节」，读完即止，不等 EOF
-            byte[] bodyBytes = new byte[0];
-            if (contentLength > 0 && contentLength <= 512 * 1024) {
-                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                byte[] buf = new byte[Math.min(contentLength, 8192)];
-                int remain = contentLength, n;
-                while (remain > 0 && (n = is.read(buf, 0, Math.min(remain, buf.length))) > 0) {
-                    baos.write(buf, 0, n);
-                    remain -= n;
-                }
-                bodyBytes = baos.toByteArray();
+            // 关键：curl -d 默认先发 Expect:100-continue 再等服务端放行才发 body。
+            // 不回这行，curl 死等发 body、服务端死等收 body -> 互锁 -> Ctrl+C 才断、body 空。
+            if (expectContinue) {
+                os.write("HTTP/1.1 100 Continue\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                os.flush();
             }
+
+            // body 读取：chunked 走分块解码；否则严格按 Content-Length 读原始字节，读完即止，不等 EOF
+            byte[] bodyBytes = new byte[0];
+            try {
+                if (chunked) {
+                    bodyBytes = readChunked(is);
+                } else if (contentLength > 0 && contentLength <= 512 * 1024) {
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[Math.min(contentLength, 8192)];
+                    int remain = contentLength, n;
+                    while (remain > 0 && (n = is.read(buf, 0, Math.min(remain, buf.length))) > 0) {
+                        baos.write(buf, 0, n);
+                        remain -= n;
+                    }
+                    bodyBytes = baos.toByteArray();
+                }
+            } catch (Exception ignored) {}
             String body = new String(bodyBytes, java.nio.charset.StandardCharsets.UTF_8);
 
             String wantPath = ConfigStore.getPath(this);
@@ -260,6 +279,31 @@ public class WebhookService extends Service {
             recordHit(b);
         } catch (Exception ignored) {
         }
+    }
+
+    /** 读 Transfer-Encoding: chunked 的 body：逐块解析长度，拼装原始字节，遇到 0 长度块结束 */
+    private static byte[] readChunked(InputStream is) throws java.io.IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        while (true) {
+            String sizeLine = readLine(is);
+            if (sizeLine == null) break;
+            int semi = sizeLine.indexOf(';');           // 块大小后可跟扩展 ";xxx"，忽略
+            String sz = (semi >= 0 ? sizeLine.substring(0, semi) : sizeLine).trim();
+            int len;
+            try { len = Integer.parseInt(sz, 16); } catch (Exception e) { break; }
+            if (len <= 0) {
+                // 读完最后的 0 块后的尾随 CRLF
+                readLine(is);
+                break;
+            }
+            byte[] buf = new byte[len];
+            int off = 0, n;
+            while (off < len && (n = is.read(buf, off, len - off)) > 0) off += n;
+            out.write(buf, 0, off);
+            readLine(is);                                // 每块数据后有一个 CRLF
+            if (out.size() > 512 * 1024) break;          // 兜底限流
+        }
+        return out.toByteArray();
     }
 
     /** 逐字节读一行（以 \n 结尾），按 ISO-8859-1 解码保证头部字节 1:1；流未读到任何字节且遇 EOF 返回 null */
