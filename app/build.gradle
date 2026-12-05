@@ -2,12 +2,12 @@ apply plugin: 'com.android.application'
 
 android {
     namespace 'com.mcmineleng.webhookinfo'
-    compileSdk 34
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.mcmineleng.webhookinfo"
         minSdk 21
-        targetSdk 34
+        targetSdk 36
         versionCode 1
         versionName "1.0"
     }
@@ -22,9 +22,14 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+
+    // AGP 9 默认开启部分新校验；本工程无需额外打包选项，保持默认即可
+    buildFeatures {
+        buildConfig false
+    }
 }
 
 dependencies {
-    implementation 'androidx.appcompat:appcompat:1.6.1'
-    implementation 'com.google.android.material:material:1.11.0'
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'com.google.android.material:material:1.12.0'
 }

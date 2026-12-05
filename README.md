@@ -2,6 +2,20 @@
 
 纯 Java 安卓 App：本地监听一个 HTTP 端口收 webhook，收到后发系统通知；同时内置并托管 frpc。
 
+## 构建工具链
+
+- **AGP 9.0.0** + **Gradle 9.1**（`gradle-wrapper.properties`）
+- **JDK 17~21** 运行 Gradle（AGP 9 不支持 JDK 11；推荐 JDK 17）
+- `compileSdk / targetSdk 36`，Java 17 源码级别
+
+```bash
+export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64   # 或 JDK 21
+./gradlew assembleRelease
+```
+
+> 若之前用 JDK 21 + 旧 AGP 8.1 报 `jlink / core-for-system-modules.jar`，
+> 升级到本套 AGP 9 + Gradle 9.1 后已解决（Gradle 9 原生支持 JDK 21）。
+
 ## 架构（双进程 + Binder/AIDL）
 
 跟微信那类 App 一样，后台任务放在**独立进程**：

@@ -111,7 +111,12 @@ public class WebhookService extends Service {
             stopEverything();
             return START_NOT_STICKY;
         }
-        startForeground(NOTIF_ID, buildNotification("服务运行中…"));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, buildNotification("服务运行中…"),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } else {
+            startForeground(NOTIF_ID, buildNotification("服务运行中…"));
+        }
         running = true;
 
         if (ACTION_KEEPALIVE.equals(action)) {
