@@ -122,12 +122,21 @@ public class WebhookService extends Service {
         running = true;
 
         if (ACTION_KEEPALIVE.equals(action)) {
-            ensureFrpc();
+            // 保活自检：只“重新确认”前台与监听，【绝不能 stopSelf】。
+            // 之前这里 stopSelf(startId) 会把整个服务停掉 -> onDestroy -> stopForeground(true)
+            // 撤掉前台通知 + 关闭 ServerSocket，导致每 60s 前台保护消失一次、进程被冻结/
+            // 端口空响应。正确做法：重申前台通知（防被折叠降级）+ 确保监听在，服务持续存活。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, buildNotification("服务运行中…"),
+                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(NOTIF_ID, buildNotification("服务运行中…"));
+            }
             ensureServer();
+            ensureFrpc();
             scheduleSelf();
             broadcastStatus();
-            stopSelf(startId);
-            return START_NOT_STICKY;
+            return START_STICKY;
         }
         ensureServer();
         ensureFrpc();
