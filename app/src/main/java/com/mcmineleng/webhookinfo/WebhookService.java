@@ -8,6 +8,8 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.media.MediaPlayer;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -49,6 +51,8 @@ public class WebhookService extends Service {
     private Thread acceptThread;
     private Process frpcProc;
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
+    private MediaPlayer silencePlayer;
 
     /** 跨进程回调注册表（Binder 自带死亡感知） */
     private final RemoteCallbackList<IWebhookCallback> callbacks = new RemoteCallbackList<>();
@@ -104,6 +108,20 @@ public class WebhookService extends Service {
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "webhookinfo::keep");
         wakeLock.acquire(10 * 60 * 60 * 1000L);
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                int lvl = WifiManager.WIFI_MODE_FULL_LOW_LATENCY;
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    lvl = 3; // WIFI_MODE_FULL_HIGH_PERF 常量值（API<29 用旧常量）
+                }
+                wifiLock = wm.createWifiLock(lvl, "webhookinfo::wifi");
+                wifiLock.setReferenceCounted(false);
+                wifiLock.acquire();
+            }
+        } catch (Exception e) {
+            appendLog(this, "WifiLock 获取失败: " + e.getMessage());
+        }
     }
 
     @Override
@@ -134,12 +152,14 @@ public class WebhookService extends Service {
             }
             ensureServer();
             ensureFrpc();
+            ensureAntiFreeze();
             scheduleSelf();
             broadcastStatus();
             return START_STICKY;
         }
         ensureServer();
         ensureFrpc();
+        ensureAntiFreeze();
         scheduleSelf();
         broadcastStatus();
         return START_STICKY;
@@ -163,9 +183,100 @@ public class WebhookService extends Service {
         if (server != null) { try { server.close(); } catch (Exception ignored) {} }
         if (acceptThread != null) acceptThread.interrupt();
         stopFrpc();
+        stopSilenceAudio();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
         broadcastStatus();
         stopForeground(true);
+    }
+
+    // ---------------- 防冻（抄 Termux sleepless：静音音频会话让系统不把进程判为可冻结） ----------------
+    /**
+     * 关键点：PARTIAL_WAKE_LOCK 只保证 CPU 不睡，但国产 ROM 的“智能冻结”(cgroup v2 freezer)
+     * 会连前台服务一起冻。一个【活跃的音频播放会话】是系统判定“App 在做前台类工作”的强信号，
+     * 可让进程免于被冻结 —— 这正是 termux-sleepless 循环播放静音 WAV 的原理。
+     * 这里播放一段静音 PCM 并 setLooping，仅需 WAKE_LOCK 权限，复用现有 dataSync 前台服务，
+     * 不额外声明 mediaPlayback 类型，规避 Android 14 后台起 media 服务的合规限制。
+     */
+    private void ensureAntiFreeze() {
+        ensureWakeLock();
+        ensureWifiLock();
+        ensureSilenceAudio();
+    }
+
+    private void ensureWakeLock() {
+        try {
+            if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(10 * 60 * 60 * 1000L);
+        } catch (Exception ignored) {}
+    }
+
+    private void ensureWifiLock() {
+        try {
+            if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
+        } catch (Exception ignored) {}
+    }
+
+    private void ensureSilenceAudio() {
+        try {
+            if (silencePlayer != null && silencePlayer.isPlaying()) return;
+            File wav = new File(getFilesDir(), "silence.wav");
+            if (!wav.exists() || wav.length() != 44 + 8000 * 2) writeSilenceWav(wav);
+            if (silencePlayer != null) { try { silencePlayer.release(); } catch (Exception ignored) {} }
+            silencePlayer = new MediaPlayer();
+            silencePlayer.setLooping(true);
+            silencePlayer.setVolume(0f, 0f);          // 双保险：即便解码异常也无声
+            try {
+                java.io.FileInputStream fis = new java.io.FileInputStream(wav);
+                silencePlayer.setDataSource(fis.getFD());
+                fis.close();
+            } catch (Exception e) {
+                silencePlayer.setDataSource(wav.getAbsolutePath());
+            }
+            silencePlayer.prepare();
+            silencePlayer.start();
+            appendLog(this, "静音防冻音频已启动");
+        } catch (Exception e) {
+            appendLog(this, "静音防冻音频启动失败: " + e.getMessage());
+        }
+    }
+
+    private void stopSilenceAudio() {
+        if (silencePlayer != null) {
+            try { silencePlayer.stop(); } catch (Exception ignored) {}
+            try { silencePlayer.release(); } catch (Exception ignored) {}
+            silencePlayer = null;
+        }
+    }
+
+    /** 生成 1 秒单声道 8000Hz 16bit PCM 静音 WAV（44 字节头 + 全 0 采样 = 数字静音） */
+    private static void writeSilenceWav(File f) throws java.io.IOException {
+        int sampleRate = 8000, channels = 1, bits = 16;
+        int dataBytes = sampleRate * channels * (bits / 8); // 1 秒
+        java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "rw");
+        raf.setLength(0);
+        raf.write("RIFF".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        raf.write(le32(36 + dataBytes));
+        raf.write("WAVE".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        raf.write("fmt ".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        raf.write(le32(16));                       // fmt chunk size
+        raf.write(le16(1));                        // PCM
+        raf.write(le16(channels));
+        raf.write(le32(sampleRate));
+        raf.write(le32(sampleRate * channels * (bits / 8))); // byte rate
+        raf.write(le16(channels * (bits / 8)));    // block align
+        raf.write(le16(bits));
+        raf.write("data".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        raf.write(le32(dataBytes));
+        raf.write(new byte[dataBytes]);            // 静音采样
+        raf.close();
+    }
+
+    private static byte[] le32(int v) {
+        return new byte[]{ (byte) v, (byte) (v >>> 8), (byte) (v >>> 16), (byte) (v >>> 24) };
+    }
+
+    private static byte[] le16(int v) {
+        return new byte[]{ (byte) v, (byte) (v >>> 8) };
     }
 
     // ---------------- webhook 监听 ----------------
