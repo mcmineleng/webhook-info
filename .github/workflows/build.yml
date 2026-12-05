@@ -1,9 +1,16 @@
 name: Build APK
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: '选择要构建的 APK 类型'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug        # 调试版 APK（assembleDebug，自带签名可直接安装）
+          - release      # 发布版 APK（assembleRelease，未签名需另行签名）
 
 # 只发布到 Actions 产物(Artifact)，不创建 Release
 permissions:
@@ -32,18 +39,42 @@ jobs:
 
       # 仓库已含 gradlew + gradle-wrapper.jar（指向 Gradle 9.1.0），直接用 wrapper 构建
       - name: Build debug APK
+        if: ${{ github.event.inputs.build_type == 'debug' }}
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon --stacktrace assembleDebug
 
-      - name: Verify APK contents
+      - name: Build release APK
+        if: ${{ github.event.inputs.build_type == 'release' }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleRelease
+
+      - name: Verify APK contents (debug)
+        if: ${{ github.event.inputs.build_type == 'debug' }}
         run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
           unzip -l "$APK" | grep -E "AndroidManifest.xml|resources.arsc|classes.dex|lib/" || true
 
-      - name: Upload APK artifact
+      - name: Verify APK contents (release)
+        if: ${{ github.event.inputs.build_type == 'release' }}
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+          echo "Verifying $APK"
+          unzip -l "$APK" | grep -E "AndroidManifest.xml|resources.arsc|classes.dex|lib/" || true
+
+      - name: Upload debug APK artifact
+        if: ${{ github.event.inputs.build_type == 'debug' }}
         uses: actions/upload-artifact@v4
         with:
           name: webhook-info-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload release APK artifact
+        if: ${{ github.event.inputs.build_type == 'release' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: webhook-info-release-apk
+          path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
