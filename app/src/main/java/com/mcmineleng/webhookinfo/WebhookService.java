@@ -1,0 +1,404 @@
+package com.mcmineleng.webhookinfo;
+
+import android.app.AlarmManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.PowerManager;
+import android.os.RemoteCallbackList;
+import android.os.RemoteException;
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 后台进程（:backend）里的前台服务：
+ *  - ServerSocket 监听端口处理 webhook（POST + 路径 + token -> 弹通知 + 经 Binder 回调推给 UI）
+ *  - 托管 frpc 进程，挂了自动拉起
+ *  - WakeLock + AlarmManager 自检保活；onTaskRemoved 重新排程防止划卡片被杀
+ *  - 通过 AIDL(IWebhookService.Stub) 向 UI 进程暴露 Binder 接口
+ */
+public class WebhookService extends Service {
+
+    private static final String TAG = "WebhookService";
+    public static final String CHANNEL_ID = "webhook_info";
+    public static final int NOTIF_ID = 1001;
+    public static final String ACTION_START = "com.mcmineleng.webhookinfo.START";
+    public static final String ACTION_STOP = "com.mcmineleng.webhookinfo.STOP";
+    public static final String ACTION_KEEPALIVE = "com.mcmineleng.webhookinfo.KEEPALIVE";
+
+    private ServerSocket server;
+    private volatile boolean serve = false;
+    private Thread acceptThread;
+    private Process frpcProc;
+    private PowerManager.WakeLock wakeLock;
+
+    /** 跨进程回调注册表（Binder 自带死亡感知） */
+    private final RemoteCallbackList<IWebhookCallback> callbacks = new RemoteCallbackList<>();
+
+    // 进程内可见的运行状态（UI 通过 Binder 查询）
+    volatile boolean running = false;
+    final List<String> recentHits = new ArrayList<>();
+
+    // ---------------- Binder 桩：UI 进程拿到的就是这个 ----------------
+    private final IWebhookService.Stub binder = new IWebhookService.Stub() {
+        @Override public void startService2() {
+            Intent i = new Intent(WebhookService.this, WebhookService.class);
+            i.setAction(ACTION_START);
+            try { startForegroundService(i); } catch (Exception e) { startService(i); }
+        }
+        @Override public void stopService2() {
+            Intent i = new Intent(WebhookService.this, WebhookService.class);
+            i.setAction(ACTION_STOP);
+            startService(i);
+        }
+        @Override public boolean isRunning() { return running && serve; }
+
+        @Override public int getPort() { return ConfigStore.getPort(WebhookService.this); }
+        @Override public void setPort(int port) { ConfigStore.setPort(WebhookService.this, port); }
+        @Override public String getPath() { return ConfigStore.getPath(WebhookService.this); }
+        @Override public void setPath(String path) { ConfigStore.setPath(WebhookService.this, path); }
+        @Override public String getToken() { return ConfigStore.getToken(WebhookService.this); }
+        @Override public void setToken(String token) { ConfigStore.setToken(WebhookService.this, token); }
+
+        @Override public List<String> getRecentHits() {
+            synchronized (recentHits) { return new ArrayList<>(recentHits); }
+        }
+
+        @Override public boolean isFrpcDeployed() { return FrpcDeployer.exists(WebhookService.this); }
+        @Override public boolean deployFrpc() { return FrpcDeployer.ensureBinary(WebhookService.this); }
+        @Override public boolean isFrpcRunning() { return frpcProc != null; }
+        @Override public String getCurrentConfig() { return ConfigStore.getCurrent(WebhookService.this); }
+
+        @Override public void registerCallback(IWebhookCallback cb) { if (cb != null) callbacks.register(cb); }
+        @Override public void unregisterCallback(IWebhookCallback cb) { if (cb != null) callbacks.unregister(cb); }
+    };
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return binder;
+    }
+
+    // ---------------- 生命周期 ----------------
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        createChannel();
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "webhookinfo::keep");
+        wakeLock.acquire(10 * 60 * 60 * 1000L);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent == null ? null : intent.getAction();
+        if (ACTION_STOP.equals(action)) {
+            stopEverything();
+            return START_NOT_STICKY;
+        }
+        startForeground(NOTIF_ID, buildNotification("服务运行中…"));
+        running = true;
+
+        if (ACTION_KEEPALIVE.equals(action)) {
+            ensureFrpc();
+            ensureServer();
+            scheduleSelf();
+            broadcastStatus();
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        ensureServer();
+        ensureFrpc();
+        scheduleSelf();
+        broadcastStatus();
+        return START_STICKY;
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        scheduleSelfNow(); // 划掉卡片立刻重新排一个闹钟自拉
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onDestroy() {
+        stopEverything();
+        super.onDestroy();
+    }
+
+    private void stopEverything() {
+        running = false;
+        serve = false;
+        if (server != null) { try { server.close(); } catch (Exception ignored) {} }
+        if (acceptThread != null) acceptThread.interrupt();
+        stopFrpc();
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        broadcastStatus();
+        stopForeground(true);
+    }
+
+    // ---------------- webhook 监听 ----------------
+    private void ensureServer() {
+        if (acceptThread != null && acceptThread.isAlive() && server != null && !server.isClosed()) return;
+        final int port = ConfigStore.getPort(this);
+        serve = true;
+        acceptThread = new Thread(() -> {
+            while (serve) {
+                ServerSocket ss = null;
+                try {
+                    ss = new ServerSocket();
+                    ss.setReuseAddress(true);
+                    ss.bind(new InetSocketAddress(port));
+                    server = ss;
+                    while (serve) {
+                        final Socket c = ss.accept();
+                        new Thread(() -> handleClient(c)).start();
+                    }
+                } catch (Exception e) {
+                    appendLog(this, "监听端口 " + port + " 异常: " + e.getMessage());
+                    try { Thread.sleep(3000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                } finally {
+                    if (ss != null) try { ss.close(); } catch (Exception ignored) {}
+                }
+            }
+        }, "webhook-accept");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
+    }
+
+    private void handleClient(Socket c) {
+        try (Socket sock = c;
+             BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream()));
+             OutputStream os = sock.getOutputStream();
+             PrintWriter pw = new PrintWriter(os, false)) {
+            String line = br.readLine();
+            if (line == null) return;
+            String[] req = line.split(" ");
+            String method = req.length > 0 ? req[0] : "";
+            String target = req.length > 1 ? req[1] : "/";
+            String path = target.contains("?") ? target.substring(0, target.indexOf('?')) : target;
+            String query = target.contains("?") ? target.substring(target.indexOf('?') + 1) : "";
+
+            int contentLength = 0;
+            String gotToken = null;
+            String header;
+            while ((header = br.readLine()) != null && !header.isEmpty()) {
+                int colon = header.indexOf(':');
+                if (colon <= 0) continue;
+                String k = header.substring(0, colon).trim().toLowerCase();
+                String v = header.substring(colon + 1).trim();
+                if (k.equals("content-length")) {
+                    try { contentLength = Integer.parseInt(v); } catch (Exception ignored) {}
+                } else if (k.equals("x-webhook-token")) {
+                    gotToken = v;
+                }
+            }
+
+            StringBuilder body = new StringBuilder();
+            if (contentLength > 0 && contentLength <= 512 * 1024) {
+                char[] buf = new char[Math.min(contentLength, 8192)];
+                int remain = contentLength, n;
+                while (remain > 0 && (n = br.read(buf, 0, Math.min(remain, buf.length))) > 0) {
+                    body.append(buf, 0, n);
+                    remain -= n;
+                }
+            }
+
+            String wantPath = ConfigStore.getPath(this);
+            String wantToken = ConfigStore.getToken(this);
+
+            if (!"POST".equalsIgnoreCase(method)) {
+                pw.print("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+                pw.flush(); return;
+            }
+            if (!wantPath.equals(path)) {
+                pw.print("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+                pw.flush(); return;
+            }
+            if (wantToken != null && !wantToken.isEmpty()) {
+                String qToken = getQueryParam(query, "token");
+                if (!wantToken.equals(gotToken) && !wantToken.equals(qToken)) {
+                    pw.print("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+                    pw.flush(); return;
+                }
+            }
+
+            pw.print("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+            pw.flush();
+
+            String b = body.toString();
+            if (b.isEmpty()) b = "(空 body)";
+            notifyHit(b);
+            recordHit(b);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String getQueryParam(String query, String key) {
+        if (query == null) return null;
+        for (String p : query.split("&")) {
+            int eq = p.indexOf('=');
+            if (eq > 0 && p.substring(0, eq).equals(key)) return p.substring(eq + 1);
+        }
+        return null;
+    }
+
+    private void notifyHit(String body) {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        Notification n = new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                .setContentTitle("webhook 收到请求")
+                .setContentText(body.length() > 200 ? body.substring(0, 200) : body)
+                .setStyle(new Notification.BigTextStyle().bigText(body.length() > 2000 ? body.substring(0, 2000) : body))
+                .setAutoCancel(true)
+                .setDefaults(Notification.DEFAULT_ALL)
+                .build();
+        nm.notify((int) System.currentTimeMillis(), n);
+    }
+
+    private void recordHit(String body) {
+        synchronized (recentHits) {
+            recentHits.add(0, "[" + java.text.DateFormat.getTimeInstance().format(new java.util.Date()) + "] " + body);
+            while (recentHits.size() > 50) recentHits.remove(recentHits.size() - 1);
+        }
+        appendLog(this, "webhook hit: " + (body.length() > 200 ? body.substring(0, 200) : body));
+        // 经 Binder 推给所有已注册的 UI 进程
+        final int n = callbacks.beginBroadcast();
+        for (int i = 0; i < n; i++) {
+            try { callbacks.getBroadcastItem(i).onHit(body); } catch (RemoteException ignored) {}
+        }
+        callbacks.finishBroadcast();
+    }
+
+    private void broadcastStatus() {
+        final int n = callbacks.beginBroadcast();
+        for (int i = 0; i < n; i++) {
+            try { callbacks.getBroadcastItem(i).onStatusChanged(running && serve); } catch (RemoteException ignored) {}
+        }
+        callbacks.finishBroadcast();
+    }
+
+    // ---------------- frpc 托管 ----------------
+    private void ensureFrpc() {
+        if (frpcProc != null) {
+            try {
+                frpcProc.exitValue();
+                frpcProc = null;
+            } catch (IllegalThreadStateException e) {
+                return;
+            }
+        }
+        if (!FrpcDeployer.exists(this) && !FrpcDeployer.ensureBinary(this)) {
+            appendLog(this, "frpc 二进制缺失，跳过启动");
+            return;
+        }
+        File conf = ConfigStore.currentConfigFile(this);
+        if (conf == null) {
+            appendLog(this, "没有可用 frpc 配置，跳过启动");
+            return;
+        }
+        try {
+            File bin = FrpcDeployer.binaryFile(this);
+            ProcessBuilder pb = new ProcessBuilder(bin.getAbsolutePath(), "-c", conf.getAbsolutePath());
+            pb.redirectErrorStream(true);
+            frpcProc = pb.start();
+            appendLog(this, "frpc 已启动 pid=" + frpcProc);
+            final Process p = frpcProc;
+            new Thread(() -> {
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                    String l;
+                    while ((l = r.readLine()) != null) appendLog(WebhookService.this, "frpc: " + l);
+                } catch (Exception ignored) {}
+            }, "frpc-log").start();
+        } catch (Exception e) {
+            appendLog(this, "frpc 启动失败: " + e.getMessage());
+        }
+    }
+
+    private void stopFrpc() {
+        if (frpcProc != null) {
+            frpcProc.destroy();
+            frpcProc = null;
+        }
+    }
+
+    // ---------------- 保活 ----------------
+    private void scheduleSelf() {
+        AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+        PendingIntent pi = keepAlivePi();
+        am.cancel(pi);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 60_000, pi);
+        } else {
+            am.set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 60_000, pi);
+        }
+    }
+
+    private void scheduleSelfNow() {
+        AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+        PendingIntent pi = keepAlivePi();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 2000, pi);
+        } else {
+            am.set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 2000, pi);
+        }
+    }
+
+    private PendingIntent keepAlivePi() {
+        Intent i = new Intent(this, RestartReceiver.class);
+        i.setAction(ACTION_KEEPALIVE);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getBroadcast(this, 0, i, flags);
+    }
+
+    private void createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Webhook Info", NotificationManager.IMPORTANCE_HIGH);
+                ch.setDescription("webhook 命中与后台服务");
+                nm.createNotificationChannel(ch);
+            }
+        }
+    }
+
+    private Notification buildNotification(String text) {
+        Intent open = new Intent(this, MainActivity.class);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open, flags);
+        return new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                .setContentTitle("Webhook Info")
+                .setContentText(text)
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .build();
+    }
+
+    public static synchronized void appendLog(Context ctx, String line) {
+        String msg = "[" + java.text.DateFormat.getTimeInstance().format(new java.util.Date()) + "] " + line;
+        Log.d(TAG, msg);
+        try {
+            java.io.FileWriter fw = new java.io.FileWriter(new File(ctx.getFilesDir(), "service.log"), true);
+            fw.write(msg + "\n");
+            fw.close();
+        } catch (Exception ignored) {}
+    }
+}

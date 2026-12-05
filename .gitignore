@@ -1,0 +1,9 @@
+*.iml
+.gradle/
+/local.properties
+/.idea/
+/build/
+/app/build/
+/captures/
+.DS_Store
+# 注意：frpc 二进制（jniLibs/**/libfrpc.so、assets/frpc）不忽略，会随仓库提交
