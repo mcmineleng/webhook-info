@@ -135,13 +135,27 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onStop() {
+        // 关键：切后台时【不解绑】。AOSP 缓存冻结机制规定：客户端 unbindService 后，
+        // 服务端(:backend)进程就可能进入 cached 并被冻结（线程停摆、不给 CPU），
+        // 表现为监听 socket 还在、TCP 能握手、但 accept 不跑，curl 连上却永不返回。
+        // 保持绑定 + 前台服务通知，才能让 :backend 在后台继续拿到 CPU。
+        // 只注销 UI 回调，避免后台还往已停止的界面刷新。
+        if (bound && svc != null) {
+            try { svc.unregisterCallback(callback); } catch (RemoteException ignored) {}
+        }
+        super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        // 真正销毁时才解绑
         if (bound && svc != null) {
             try { svc.unregisterCallback(callback); } catch (RemoteException ignored) {}
         }
         try { unbindService(conn); } catch (Exception ignored) {}
         bound = false;
         svc = null;
-        super.onStop();
+        super.onDestroy();
     }
 
     /** 绑定后台进程的服务，若未运行则先 start 起来再 bind */

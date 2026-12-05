@@ -486,13 +486,19 @@ public class WebhookService extends Service {
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, flags);
-        return new Notification.Builder(this, CHANNEL_ID)
+        Notification.Builder nb = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_popup_reminder)
                 .setContentTitle("Webhook Info")
                 .setContentText(text)
                 .setContentIntent(pi)
                 .setOngoing(true)
-                .build();
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setPriority(Notification.PRIORITY_LOW);
+        // 关键：后台拉起前台服务时要求"立即"提权，避免部分 ROM 把通知折叠/降级导致进程仍被判为 cached 而冻结
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            nb.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        }
+        return nb.build();
     }
 
     public static synchronized void appendLog(Context ctx, String line) {
