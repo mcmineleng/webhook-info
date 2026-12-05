@@ -208,7 +208,7 @@ public class WebhookService extends Service {
             boolean chunked = false;
             String gotToken = null;
             String header;
-            while ((header = readLine(is)) != null && !header.isEmpty()) {
+            while ((header = readLine(is)) != null && !header.trim().isEmpty()) {
                 int colon = header.indexOf(':');
                 if (colon <= 0) continue;
                 String k = header.substring(0, colon).trim().toLowerCase();
@@ -315,7 +315,12 @@ public class WebhookService extends Service {
             baos.write(b);
         }
         if (b == -1 && baos.size() == 0) return null;
-        return new String(baos.toByteArray(), java.nio.charset.StandardCharsets.ISO_8859_1);
+        // 关键修复：HTTP 行以 CRLF 结尾，必须剥掉末尾的 \r。
+        // 否则空行 "\r\n" 会读成 "\r"（非空），导致 header 循环越过空行把 body 当 header 吞掉 -> 空 body。
+        byte[] arr = baos.toByteArray();
+        int len = arr.length;
+        if (len > 0 && arr[len - 1] == '\r') len--;
+        return new String(arr, 0, len, java.nio.charset.StandardCharsets.ISO_8859_1);
     }
 
     /** 极简 URL 解码：把 + 还原为空格、%XX 还原为字节，再按 UTF-8 解码 */
