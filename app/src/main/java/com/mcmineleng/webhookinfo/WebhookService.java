@@ -286,65 +286,86 @@ public class WebhookService extends Service {
     /** 进程内单例守卫：保证全局只有一个 accept 循环在抢绑端口，杜绝多实例并发 bind。 */
     private static final Object SERVER_LOCK = new Object();
 
+    // 代际计数：只有最新一代 accept 线程才允许 bind/handle，旧代线程醒来即自杀，杜绝多实例抢绑。
+    private static int SERVER_GEN = 0;
+
     private void ensureServer() {
         synchronized (SERVER_LOCK) {
-            // 探活：线程在、socket 未关、且端口真能连上，才算健康，直接复用。
-            // 只判断 acceptThread.isAlive() 会被"僵尸 socket"骗过（线程在但端口没在听）。
+            final int port = ConfigStore.getPort(this);
+            // 端到端探活：真的发一个 HTTP 请求、要拿到响应才算健康。
+            // 不能用"TCP 能不能连上"——进程被冻住时内核仍会替 backlog 完成握手，会误判健康。
             if (acceptThread != null && acceptThread.isAlive()
                     && server != null && !server.isClosed()
-                    && isPortListening(ConfigStore.getPort(this))) {
+                    && probeSelfHttp(port)) {
                 return;
             }
-            // 到这里说明端口没在健康监听：先把可能半死的旧 socket/线程收掉，再重建。
-            appendLog(this, "端口未健康监听，重建 accept 循环…");
+            // 端口没在健康应答：升代 -> 旧代线程立刻退出；强制关掉旧 socket 释放端口，再起新代。
+            SERVER_GEN++;
+            final int gen = SERVER_GEN;
+            appendLog(this, "端口未健康应答，重建 accept 循环(gen=" + gen + ")…");
             serve = false;
-            if (server != null) { try { server.close(); } catch (Exception ignored) {} }
+            if (server != null) { try { server.close(); } catch (Exception ignored) {} server = null; }
             if (acceptThread != null) acceptThread.interrupt();
 
-            final int port = ConfigStore.getPort(this);
+            final int port2 = port;
             serve = true;
-            acceptThread = new Thread(() -> {
-                while (serve) {
-                    ServerSocket ss = null;
-                    boolean bound = false;
-                    try {
-                        ss = new ServerSocket();
-                        ss.setReuseAddress(true);
-                        ss.bind(new InetSocketAddress(port));
-                        server = ss;
-                        bound = true;
-                        // 绑定成功 -> 通知如实反映"端口在听"
-                        updateForegroundText("服务运行中 · 端口 " + port + " 已监听");
-                        appendLog(this, "端口 " + port + " 监听成功");
-                        while (serve) {
-                            final Socket c = ss.accept();
-                            new Thread(() -> handleClient(c)).start();
-                        }
-                    } catch (Exception e) {
-                        // 典型：Address already in use（另一个实例还占着端口）。
-                        // 不静默：通知如实说"端口占用重试中"，避免挂假"正常"通知。
-                        updateForegroundText("端口 " + port + " 被占用，重试中…");
-                        appendLog(this, "监听端口 " + port + " 异常: " + e.getMessage());
-                        // 绑失败先把 server 引用清空，避免探活误判；退避后由外层 while 重试
-                        try { Thread.sleep(3000); } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                        }
-                    } finally {
-                        if (ss != null) try { ss.close(); } catch (Exception ignored) {}
-                        if (bound) server = null;
-                    }
-                }
-            }, "webhook-accept");
+            acceptThread = new Thread(() -> runAcceptLoop(gen, port2), "webhook-accept-" + gen);
             acceptThread.setDaemon(true);
             acceptThread.start();
         }
     }
 
-    /** 探活：尝试自连 127.0.0.1:port，连得上才说明 ServerSocket 真的在 listen。 */
-    private boolean isPortListening(int port) {
+    /** 单代 accept 循环：绑端口 -> 收连接 -> 派发。被新一代取代或 serve=false 时退出。 */
+    private void runAcceptLoop(int gen, int port) {
+        boolean notifiedDown = false;
+        while (serve && gen == SERVER_GEN) {
+            ServerSocket ss = null;
+            try {
+                ss = new ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress(port));
+                if (gen != SERVER_GEN) { ss.close(); return; } // 已被新一代取代
+                server = ss;
+                updateForegroundText("服务运行中 · 端口 " + port + " 已监听");
+                appendLog(this, "端口 " + port + " 监听成功(gen=" + gen + ")");
+                notifiedDown = false;
+                while (serve && gen == SERVER_GEN) {
+                    final Socket c = ss.accept();
+                    if (gen != SERVER_GEN) { c.close(); return; }
+                    new Thread(() -> handleClient(c)).start();
+                }
+            } catch (Exception e) {
+                if (gen != SERVER_GEN) return; // 旧代线程被关 socket 唤醒，静默退出
+                // 端口占用/绑定失败：不刷屏——只在状态翻转时提示一次，退避后由外层重试。
+                if (!notifiedDown) {
+                    updateForegroundText("端口 " + port + " 被占用，重试中…");
+                    appendLog(this, "监听端口 " + port + " 异常: " + e.getMessage());
+                    notifiedDown = true;
+                }
+                try { Thread.sleep(2000); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt(); return;
+                }
+            } finally {
+                if (ss != null) try { ss.close(); } catch (Exception ignored) {}
+                if (server == ss) server = null;
+            }
+        }
+    }
+
+    /**
+     * 端到端探活：自连 127.0.0.1:port 发一个最小 HTTP 请求，拿到任意响应字节才算活。
+     * 关键区别：TCP 连得上 ≠ accept 线程在处理（进程被冻时内核会代答握手），
+     * 必须验证"真的有应用层应答"，才不会被僵尸 socket 骗过。
+     */
+    private boolean probeSelfHttp(int port) {
         try (Socket probe = new Socket()) {
+            probe.setSoTimeout(600);
             probe.connect(new InetSocketAddress("127.0.0.1", port), 400);
-            return true;
+            OutputStream os = probe.getOutputStream();
+            os.write("POST / HTTP/1.0\r\nContent-Length: 0\r\n\r\n".getBytes("ISO-8859-1"));
+            os.flush();
+            int r = probe.getInputStream().read(); // 读到任意字节即说明 accept 线程活着
+            return r >= 0;
         } catch (Exception e) {
             return false;
         }
@@ -617,9 +638,9 @@ public class WebhookService extends Service {
         PendingIntent pi = keepAlivePi();
         am.cancel(pi);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 60_000, pi);
+            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 20_000, pi);
         } else {
-            am.set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 60_000, pi);
+            am.set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 20_000, pi);
         }
     }
 
