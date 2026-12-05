@@ -132,10 +132,10 @@ public class WebhookService extends Service {
             return START_NOT_STICKY;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, buildNotification("服务运行中…"),
+            startForeground(NOTIF_ID, buildNotification("服务启动中…"),
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } else {
-            startForeground(NOTIF_ID, buildNotification("服务运行中…"));
+            startForeground(NOTIF_ID, buildNotification("服务启动中…"));
         }
         running = true;
 
@@ -145,10 +145,10 @@ public class WebhookService extends Service {
             // 撤掉前台通知 + 关闭 ServerSocket，导致每 60s 前台保护消失一次、进程被冻结/
             // 端口空响应。正确做法：重申前台通知（防被折叠降级）+ 确保监听在，服务持续存活。
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, buildNotification("服务运行中…"),
+                startForeground(NOTIF_ID, buildNotification("服务启动中…"),
                         android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
             } else {
-                startForeground(NOTIF_ID, buildNotification("服务运行中…"));
+                startForeground(NOTIF_ID, buildNotification("服务启动中…"));
             }
             ensureServer();
             ensureFrpc();
@@ -167,7 +167,10 @@ public class WebhookService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        scheduleSelfNow(); // 划掉卡片立刻重新排一个闹钟自拉
+        // 划掉卡片后只排一个兜底 Alarm 由 RestartReceiver 单路拉起。
+        // 【不再就地 startForegroundService】——否则会和 Alarm 路径并发，造成多实例
+        // 同时抢绑 18080 -> "Address already in use" -> 僵尸前台服务(通知在、端口死)。
+        scheduleSelfNow();
         super.onTaskRemoved(rootIntent);
     }
 
@@ -280,32 +283,80 @@ public class WebhookService extends Service {
     }
 
     // ---------------- webhook 监听 ----------------
+    /** 进程内单例守卫：保证全局只有一个 accept 循环在抢绑端口，杜绝多实例并发 bind。 */
+    private static final Object SERVER_LOCK = new Object();
+
     private void ensureServer() {
-        if (acceptThread != null && acceptThread.isAlive() && server != null && !server.isClosed()) return;
-        final int port = ConfigStore.getPort(this);
-        serve = true;
-        acceptThread = new Thread(() -> {
-            while (serve) {
-                ServerSocket ss = null;
-                try {
-                    ss = new ServerSocket();
-                    ss.setReuseAddress(true);
-                    ss.bind(new InetSocketAddress(port));
-                    server = ss;
-                    while (serve) {
-                        final Socket c = ss.accept();
-                        new Thread(() -> handleClient(c)).start();
-                    }
-                } catch (Exception e) {
-                    appendLog(this, "监听端口 " + port + " 异常: " + e.getMessage());
-                    try { Thread.sleep(3000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-                } finally {
-                    if (ss != null) try { ss.close(); } catch (Exception ignored) {}
-                }
+        synchronized (SERVER_LOCK) {
+            // 探活：线程在、socket 未关、且端口真能连上，才算健康，直接复用。
+            // 只判断 acceptThread.isAlive() 会被"僵尸 socket"骗过（线程在但端口没在听）。
+            if (acceptThread != null && acceptThread.isAlive()
+                    && server != null && !server.isClosed()
+                    && isPortListening(ConfigStore.getPort(this))) {
+                return;
             }
-        }, "webhook-accept");
-        acceptThread.setDaemon(true);
-        acceptThread.start();
+            // 到这里说明端口没在健康监听：先把可能半死的旧 socket/线程收掉，再重建。
+            appendLog(this, "端口未健康监听，重建 accept 循环…");
+            serve = false;
+            if (server != null) { try { server.close(); } catch (Exception ignored) {} }
+            if (acceptThread != null) acceptThread.interrupt();
+
+            final int port = ConfigStore.getPort(this);
+            serve = true;
+            acceptThread = new Thread(() -> {
+                while (serve) {
+                    ServerSocket ss = null;
+                    boolean bound = false;
+                    try {
+                        ss = new ServerSocket();
+                        ss.setReuseAddress(true);
+                        ss.bind(new InetSocketAddress(port));
+                        server = ss;
+                        bound = true;
+                        // 绑定成功 -> 通知如实反映"端口在听"
+                        updateForegroundText("服务运行中 · 端口 " + port + " 已监听");
+                        appendLog(this, "端口 " + port + " 监听成功");
+                        while (serve) {
+                            final Socket c = ss.accept();
+                            new Thread(() -> handleClient(c)).start();
+                        }
+                    } catch (Exception e) {
+                        // 典型：Address already in use（另一个实例还占着端口）。
+                        // 不静默：通知如实说"端口占用重试中"，避免挂假"正常"通知。
+                        updateForegroundText("端口 " + port + " 被占用，重试中…");
+                        appendLog(this, "监听端口 " + port + " 异常: " + e.getMessage());
+                        // 绑失败先把 server 引用清空，避免探活误判；退避后由外层 while 重试
+                        try { Thread.sleep(3000); } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    } finally {
+                        if (ss != null) try { ss.close(); } catch (Exception ignored) {}
+                        if (bound) server = null;
+                    }
+                }
+            }, "webhook-accept");
+            acceptThread.setDaemon(true);
+            acceptThread.start();
+        }
+    }
+
+    /** 探活：尝试自连 127.0.0.1:port，连得上才说明 ServerSocket 真的在 listen。 */
+    private boolean isPortListening(int port) {
+        try (Socket probe = new Socket()) {
+            probe.connect(new InetSocketAddress("127.0.0.1", port), 400);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 更新前台通知文案（服务已前台时才有效，异常吞掉不影响主流程）。 */
+    private void updateForegroundText(String text) {
+        try {
+            Notification n = buildNotification(text);
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(NOTIF_ID, n);
+        } catch (Exception ignored) {}
     }
 
     private void handleClient(Socket c) {
@@ -575,10 +626,11 @@ public class WebhookService extends Service {
     private void scheduleSelfNow() {
         AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
         PendingIntent pi = keepAlivePi();
+        long at = System.currentTimeMillis() + 1500; // 单路兜底拉起，不与就地直拉抢绑
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 2000, pi);
+            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
         } else {
-            am.set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 2000, pi);
+            am.set(AlarmManager.RTC_WAKEUP, at, pi);
         }
     }
 
