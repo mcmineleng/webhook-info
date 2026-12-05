@@ -16,7 +16,9 @@ import android.os.RemoteException;
 import android.util.Log;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.PrintWriter;
@@ -188,11 +190,11 @@ public class WebhookService extends Service {
 
     private void handleClient(Socket c) {
         try (Socket sock = c;
-             BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream()));
-             OutputStream os = sock.getOutputStream();
-             PrintWriter pw = new PrintWriter(os, false)) {
-            String line = br.readLine();
-            if (line == null) return;
+             InputStream is = sock.getInputStream();
+             OutputStream os = sock.getOutputStream()) {
+            // 逐字节读请求行，避免 BufferedReader 预读把 body 字节吞进缓冲区
+            String line = readLine(is);
+            if (line == null || line.isEmpty()) return;
             String[] req = line.split(" ");
             String method = req.length > 0 ? req[0] : "";
             String target = req.length > 1 ? req[1] : "/";
@@ -202,7 +204,7 @@ public class WebhookService extends Service {
             int contentLength = 0;
             String gotToken = null;
             String header;
-            while ((header = br.readLine()) != null && !header.isEmpty()) {
+            while ((header = readLine(is)) != null && !header.isEmpty()) {
                 int colon = header.indexOf(':');
                 if (colon <= 0) continue;
                 String k = header.substring(0, colon).trim().toLowerCase();
@@ -214,44 +216,91 @@ public class WebhookService extends Service {
                 }
             }
 
-            StringBuilder body = new StringBuilder();
+            // body 严格按 Content-Length 读「原始字节」，读完即止，不等 EOF
+            byte[] bodyBytes = new byte[0];
             if (contentLength > 0 && contentLength <= 512 * 1024) {
-                char[] buf = new char[Math.min(contentLength, 8192)];
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                byte[] buf = new byte[Math.min(contentLength, 8192)];
                 int remain = contentLength, n;
-                while (remain > 0 && (n = br.read(buf, 0, Math.min(remain, buf.length))) > 0) {
-                    body.append(buf, 0, n);
+                while (remain > 0 && (n = is.read(buf, 0, Math.min(remain, buf.length))) > 0) {
+                    baos.write(buf, 0, n);
                     remain -= n;
                 }
+                bodyBytes = baos.toByteArray();
             }
+            String body = new String(bodyBytes, java.nio.charset.StandardCharsets.UTF_8);
 
             String wantPath = ConfigStore.getPath(this);
             String wantToken = ConfigStore.getToken(this);
 
             if (!"POST".equalsIgnoreCase(method)) {
-                pw.print("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
-                pw.flush(); return;
+                os.write("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                os.flush(); return;
             }
             if (!wantPath.equals(path)) {
-                pw.print("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
-                pw.flush(); return;
+                os.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                os.flush(); return;
             }
             if (wantToken != null && !wantToken.isEmpty()) {
-                String qToken = getQueryParam(query, "token");
-                if (!wantToken.equals(gotToken) && !wantToken.equals(qToken)) {
-                    pw.print("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
-                    pw.flush(); return;
+                // token 先做 URL 解码再比对，避免 %XX 编码导致误判
+                String qTokenRaw = getQueryParam(query, "token");
+                String qToken = qTokenRaw == null ? null : urlDecode(qTokenRaw);
+                String headToken = gotToken == null ? null : gotToken.trim();
+                if (!wantToken.equals(headToken) && !wantToken.equals(qToken)) {
+                    os.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    os.flush(); return;
                 }
             }
 
-            pw.print("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
-            pw.flush();
+            os.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            os.flush();
 
-            String b = body.toString();
-            if (b.isEmpty()) b = "(空 body)";
+            String b = body.isEmpty() ? "(空 body)" : body;
             notifyHit(b);
             recordHit(b);
         } catch (Exception ignored) {
         }
+    }
+
+    /** 逐字节读一行（以 \n 结尾），按 ISO-8859-1 解码保证头部字节 1:1；流未读到任何字节且遇 EOF 返回 null */
+    private static String readLine(InputStream is) throws java.io.IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        int b;
+        while ((b = is.read()) != -1) {
+            if (b == '\n') break;
+            baos.write(b);
+        }
+        if (b == -1 && baos.size() == 0) return null;
+        return new String(baos.toByteArray(), java.nio.charset.StandardCharsets.ISO_8859_1);
+    }
+
+    /** 极简 URL 解码：把 + 还原为空格、%XX 还原为字节，再按 UTF-8 解码 */
+    private static String urlDecode(String s) {
+        if (s == null) return null;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch == '+') {
+                baos.write(' ');
+            } else if (ch == '%' && i + 2 < s.length()) {
+                try {
+                    baos.write(Integer.parseInt(s.substring(i + 1, i + 3), 16));
+                    i += 2;
+                } catch (Exception e) {
+                    baos.write(ch);
+                }
+            } else {
+                // 非 ASCII 原样按 UTF-8 落入
+                if (ch < 0x80) {
+                    baos.write(ch);
+                } else {
+                    String ss = String.valueOf(ch);
+                    byte[] bytes = ss.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    for (byte by : bytes) baos.write(by);
+                }
+            }
+        }
+        return new String(baos.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
     }
 
     private static String getQueryParam(String query, String key) {
