@@ -26,6 +26,7 @@ android {
     // AGP 9 默认开启部分新校验；本工程无需额外打包选项，保持默认即可
     buildFeatures {
         buildConfig false
+        aidl true
     }
 }
 

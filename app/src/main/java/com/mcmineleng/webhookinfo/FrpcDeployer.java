@@ -25,13 +25,13 @@ public final class FrpcDeployer {
     }
 
     public static boolean exists(Context ctx) {
-        File f = binaryFile(Context);
+        File f = binaryFile(ctx);
         return f.exists() && f.length() > 0;
     }
 
     public static synchronized boolean ensureBinary(Context ctx) {
         try {
-            File out = binaryFile(Context);
+            File out = binaryFile(ctx);
             if (out.exists() && out.length() > 0) {
                 if (!out.canExecute()) out.setExecutable(true, false);
                 return true;
@@ -75,7 +75,7 @@ public final class FrpcDeployer {
              FileOutputStream fos = new FileOutputStream(dst)) {
             byte[] buf = new byte[8192];
             int n;
-            while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
+            while ((n = fis.read(buf)) > 0) fos.write(buf, 0, n);
             return dst.length() > 0;
         } catch (Exception e) {
             return false;
