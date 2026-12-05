@@ -12,7 +12,21 @@ android {
         versionName "1.0"
     }
 
+    signingConfigs {
+        // 固定 debug 签名：keystore 随仓库提交，密码即为公开调试值，保证各环境签名一致、可覆盖安装
+        debug {
+            storeFile file('debug.p12')
+            storePassword project.findProperty('debugStorePassword') ?: 'dev-debug'
+            keyAlias 'debug'
+            keyPassword project.findProperty('debugKeyPassword') ?: 'dev-debug'
+            storeType 'PKCS12'
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
         release {
             minifyEnabled false
         }

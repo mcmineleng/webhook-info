@@ -38,8 +38,13 @@ jobs:
             "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
       # 仓库已含 gradlew + gradle-wrapper.jar（指向 Gradle 9.1.0），直接用 wrapper 构建
+      # 固定 debug 签名：密码与 app/debug.p12 一致，经 ORG_GRADLE_PROJECT_ 环境变量注入 Gradle，
+      # 对应 app/build.gradle 里 signingConfigs.debug（也可直接在 build.gradle 写死，二者取其一）
       - name: Build debug APK
         if: ${{ github.event.inputs.build_type == 'debug' }}
+        env:
+          ORG_GRADLE_PROJECT_debugStorePassword: dev-debug
+          ORG_GRADLE_PROJECT_debugKeyPassword: dev-debug
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon --stacktrace assembleDebug
@@ -55,6 +60,9 @@ jobs:
         run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
           unzip -l "$APK" | grep -E "AndroidManifest.xml|resources.arsc|classes.dex|lib/" || true
+          echo "=== 签名信息 ==="
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$APKSIGNER" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)" || true
 
       - name: Verify APK contents (release)
         if: ${{ github.event.inputs.build_type == 'release' }}
